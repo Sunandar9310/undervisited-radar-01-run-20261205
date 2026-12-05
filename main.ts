@@ -1,168 +1,157 @@
 // Undervisited Radar: rank eligible Roblox games most likely to reach
 // 100,000 total visits within 30 days of the snapshot.
 //
-// Approach: for each eligible game (visits < 25,000) estimate its daily
-// visit rate from a spike-robust median of recent days, estimate its daily
-// growth from the slope of log(daily visits) over the last week (weighted
-// by how consistent that trend is), project 30 days out, and adjust by
-// staying-power signals (favorites share, session length). A game is
-// picked only when its projected 30-day visits reach the visits it still
-// needs. Platform-wide drift detects no-breakout weeks, where the empty
-// list is the right answer. Single-day spikes that are already fading are
-// penalised so they do not crowd out steady growers.
+// For each eligible game (visits < 25,000): take a spike-robust median
+// of recent daily visits as the base rate, estimate daily growth from
+// the log-linear slope over the post-release window (up to 14 days,
+// weighted by R^2 so noisy trends count less, capped at 15%/day),
+// project 30 days out, and adjust by staying power (favorites share,
+// session length). A game is picked only when its projection covers
+// the gap to 100k. A single-day spike (a jump far above the day before
+// it, fresh or decaying) gets growth zeroed and the base falls back to
+// the pre-spike level. A platform-wide drift gate empties the list on
+// no-breakout weeks, where any pick scores 0 and the empty list
+// scores 1. New launches are down-weighted.
 //
-// Node 22, stdlib only, deterministic. Reads every *.in file in
-// MAKEFUN_INPUT_DIR (default /input) and writes the matching *.out file
-// to MAKEFUN_OUTPUT_DIR (default /output).
-import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+// Node 22, stdlib only, deterministic. Reads *.in from
+// MAKEFUN_INPUT_DIR (default /input), writes *.out to
+// MAKEFUN_OUTPUT_DIR (default /output).
+import * as fs from "node:fs";
+import * as path from "node:path";
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? "/input";
+const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
 
-const TARGET = 100_000;
-const ELIGIBLE_MAX = 25_000;
-const MAX_PICKS = 10;
-const HORIZON_DAYS = 30;
-// A week whose platform-wide daily visits drift below this is treated as
-// a no-breakout week: any pick scores 0 there, the empty list scores 1.
-const DRIFT_GATE = 1.07;
-// A game is picked only when its projected 30-day visits cover the gap.
-const PICK_THRESHOLD = 1.0;
-// Daily growth is capped: the simulation's growers rarely sustain more.
-const GROWTH_CAP = 0.15;
-// New launches (under a week of history) are noisy and often crash after
-// a strong first days, so their scores are down-weighted hard.
-const NEW_LAUNCH_WEIGHT = 0.15;
+type Game = {
+  id: string;
+  visits: number;
+  favorites: number;
+  avg_session_min: number;
+  days_since_release: number;
+  daily_visits: number[];
+};
 
 function median(xs: number[]): number {
-  if (xs.length === 0) return 0;
   const s = [...xs].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  const n = s.length;
+  if (n === 0) return 0;
+  if (n % 2 === 1) return s[(n - 1) / 2];
+  return (s[n / 2 - 1] + s[n / 2]) / 2;
 }
 
-// Slope and R^2 of log(daily) against day over the last `n` days.
-// Returns [slope, r2]; slope <= 0 means flat or shrinking.
-function logSlope(daily: number[], n: number): [number, number] {
-  const recent = daily.slice(-n);
-  const xs: number[] = [];
-  const ys: number[] = [];
-  for (let i = 0; i < recent.length; i++) {
-    if (recent[i] > 0) {
-      xs.push(i);
-      ys.push(Math.log(recent[i]));
-    }
+// Fit a line to log(daily visits) over the recent window; return the
+// per-day slope and how consistently the data follows that line (R^2).
+function logGrowth(ys: number[]): { slope: number; r2: number } {
+  const n = ys.length;
+  const logs = ys.map((v) => Math.log(Math.max(v, 1)));
+  const mx = (n - 1) / 2;
+  const my = logs.reduce((a, b) => a + b, 0) / n;
+  let sxx = 0;
+  let sxy = 0;
+  let sst = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = i - mx;
+    sxx += dx * dx;
+    sxy += dx * (logs[i] - my);
+    sst += (logs[i] - my) * (logs[i] - my);
   }
-  if (xs.length < 3) return [0, 0];
-  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
-  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
-  let den = 0;
-  let num = 0;
-  for (let i = 0; i < xs.length; i++) {
-    den += (xs[i] - mx) ** 2;
-    num += (xs[i] - mx) * (ys[i] - my);
+  const slope = sxx > 0 ? sxy / sxx : 0;
+  let sse = 0;
+  for (let i = 0; i < n; i++) {
+    const pred = my + slope * (i - mx);
+    sse += (logs[i] - pred) * (logs[i] - pred);
   }
-  if (den === 0) return [0, 0];
-  const slope = num / den;
-  let ssTot = 0;
-  let ssRes = 0;
-  for (let i = 0; i < xs.length; i++) {
-    const fit = my + slope * (xs[i] - mx);
-    ssTot += (ys[i] - my) ** 2;
-    ssRes += (ys[i] - fit) ** 2;
-  }
-  const r2 = ssTot > 0 ? 1 - ssRes / ssTot : 0;
-  return [slope, r2];
+  const r2 = sst > 0 ? Math.max(0, 1 - sse / sst) : 0;
+  return { slope, r2 };
 }
 
-// Platform-wide drift: average daily visits over the second half of the
-// window divided by the first half. Viral weeks drift up, normal weeks
-// are flat, quiet weeks drift down, no-breakout weeks are slowest.
-function platformDrift(games: any[]): number {
-  if (games.length === 0) return 1;
-  const n = games[0].daily_visits.length;
-  const tot = new Array<number>(n).fill(0);
-  for (const g of games) {
-    const d: number[] = g.daily_visits;
-    for (let i = 0; i < n; i++) tot[i] += d[i] ?? 0;
-  }
-  const h = Math.floor(n / 2);
-  const first = tot.slice(0, h).reduce((a, b) => a + b, 0) / Math.max(h, 1);
-  const second = tot.slice(h).reduce((a, b) => a + b, 0) / Math.max(n - h, 1);
-  return second / Math.max(first, 1);
-}
+// Score one eligible game: projected 30-day visits divided by the gap
+// to 100k, adjusted by staying-power signals. >= 1 means it is
+// projected to break out.
+function scoreGame(g: Game): number {
+  const daily = g.daily_visits;
+  const win = Math.min(7, Math.max(1, g.days_since_release));
+  const recent = daily.slice(-win);
+  let base = median(recent);
+  // Trend over the longer post-release window: a real grower shows a
+  // clear slope over two weeks, while a noisy week alone understates
+  // it. The base rate stays the robust median of the last week.
+  const trendWin = Math.min(14, Math.max(1, g.days_since_release));
+  const trend = daily.slice(-trendWin);
+  let { slope, r2 } = logGrowth(trend);
 
-// Score one eligible game: projected 30-day visits (with quality
-// multipliers) divided by the visits it still needs to reach TARGET.
-function scoreGame(g: any): number {
-  const visits: number = g.visits;
-  const need = TARGET - visits;
-  if (need <= 0) return 0;
-  const d: number[] = g.daily_visits;
-  const days: number = Math.max(g.days_since_release, 1);
-  const k = Math.min(7, days);
-  let base = median(d.slice(-k));
-  let gday: number;
-
-  if (days < 7) {
-    // A new launch: only a few days of history. Credit a modest daily
-    // growth when the latest day holds up against the first, else little.
-    const rec = d.slice(-days);
-    gday = rec.length >= 2 && rec[rec.length - 1] >= rec[0] * 0.8 ? 0.08 : 0.02;
-  } else {
-    const [slope, r2] = logSlope(d, 7);
-    gday = Math.min(Math.max(slope, 0), GROWTH_CAP) * (0.5 + 0.5 * Math.max(r2, 0));
-    // Decaying spike: a huge day in the last week, well above the recent
-    // median, with the latest day already far below that peak. The spike
-    // is fading, so trust neither the growth nor the inflated median.
-    if (d.length >= 7) {
-      const recent3 = median(d.slice(-3));
-      const max7 = Math.max(...d.slice(-7));
-      if (max7 > 2.5 * Math.max(recent3, 1) && d[d.length - 1] < 0.8 * max7) {
-        gday = 0;
-        base = recent3;
-      }
-    }
+  // A single-day spike jumps far above the day before it, while steady
+  // growth keeps each day close to the last. If the window's peak is
+  // such a jump, it is a spike (fresh or decaying): zero the growth
+  // and fall back to the level before the spike, not the elevated days
+  // around it.
+  let peakIdx = 0;
+  for (let i = 1; i < recent.length; i++) if (recent[i] > recent[peakIdx]) peakIdx = i;
+  const peak = recent[peakIdx];
+  const globalIdx = daily.length - recent.length + peakIdx;
+  const prev = globalIdx > 0 ? daily[globalIdx - 1] : recent[0];
+  if (peak > 2.5 * Math.max(prev, 1)) {
+    slope = 0;
+    const before = recent.slice(0, peakIdx);
+    base = before.length > 0 ? median(before) : median(recent.filter((v) => v !== peak));
   }
 
-  // Compound the daily rate forward 30 days.
-  let proj = 0;
-  let rate = base;
-  for (let t = 0; t < HORIZON_DAYS; t++) {
-    proj += rate;
-    rate *= 1 + gday;
-  }
+  const growth = Math.min(Math.max(slope, 0) * r2, 0.15);
+  const gap = 100000 - g.visits;
+  if (gap <= 0 || base <= 0) return 0;
+  const projected =
+    growth <= 0 ? base * 30 : base * ((Math.pow(1 + growth, 30) - 1) / growth);
 
-  // Staying power, noisy but real: a higher share of visits that became
-  // favorites and longer sessions both point to a game that keeps players.
-  const fav = g.favorites / Math.max(visits, 1);
-  const sess: number = g.avg_session_min;
-  const quality = (1 + Math.min(fav, 0.12) * 2) * (1 + 0.15 * Math.min(sess, 25) / 25);
+  const favShare = Math.min(g.favorites / Math.max(g.visits, 1), 0.12);
+  const session = Math.min(g.avg_session_min, 25) / 25;
+  const quality = (1 + favShare) * (0.75 + 0.5 * session);
 
-  let score = (proj * quality) / need;
-  if (days < 7) score *= NEW_LAUNCH_WEIGHT;
+  let score = (projected / gap) * quality;
+  if (g.days_since_release < 7) score *= 0.15;
   return score;
 }
 
-function rankSnapshot(snapshot: any): string[] {
-  const games: any[] = snapshot.games ?? [];
-  if (platformDrift(games) < DRIFT_GATE) return [];
-  const scored: [string, number][] = [];
+function rank(snapshot: { games: Game[] }): string[] {
+  const games = snapshot.games;
+  // Week-kind gate: in a week where nothing breaks out the whole
+  // platform drifts down. Compare second-half vs first-half daily
+  // visits across all games; a weak drift means an empty list.
+  let first = 0;
+  let second = 0;
   for (const g of games) {
-    if (g.visits >= ELIGIBLE_MAX) continue;
-    const s = scoreGame(g);
-    if (s >= PICK_THRESHOLD) scored.push([String(g.id), s]);
+    const d = g.daily_visits;
+    const half = Math.floor(d.length / 2);
+    for (let i = 0; i < half; i++) first += d[i];
+    for (let i = half; i < d.length; i++) second += d[i];
   }
-  scored.sort((a, b) => b[1] - a[1]);
-  return scored.slice(0, MAX_PICKS).map(([id]) => id);
+  const drift = first > 0 ? second / first : 1;
+  if (drift < 1.07) return [];
+
+  const scored: { id: string; score: number }[] = [];
+  for (const g of games) {
+    if (g.visits >= 25000) continue;
+    const s = scoreGame(g);
+    if (s >= 1) scored.push({ id: g.id, score: s });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, 10).map((x) => x.id);
 }
 
-mkdirSync(OUTPUT_DIR, { recursive: true });
-for (const name of readdirSync(INPUT_DIR)) {
-  if (!name.endsWith('.in')) continue;
-  const snap = JSON.parse(readFileSync(join(INPUT_DIR, name), 'utf8'));
-  const ranked = rankSnapshot(snap);
-  writeFileSync(join(OUTPUT_DIR, `${name.slice(0, -3)}.out`), JSON.stringify({ ranked }) + '\n');
+function main(): void {
+  fs.mkdirSync(OUTPUT_DIR, { recursive: true });
+  const files = fs
+    .readdirSync(INPUT_DIR)
+    .filter((f) => f.endsWith(".in"))
+    .sort();
+  for (const f of files) {
+    const snap = JSON.parse(fs.readFileSync(path.join(INPUT_DIR, f), "utf8"));
+    const ranked = rank(snap);
+    fs.writeFileSync(
+      path.join(OUTPUT_DIR, f.replace(/\.in$/, ".out")),
+      JSON.stringify({ ranked }) + "\n",
+      "utf8"
+    );
+  }
 }
 
+main();
